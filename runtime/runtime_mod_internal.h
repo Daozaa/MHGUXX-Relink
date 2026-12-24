@@ -49,6 +49,8 @@ struct RmMod {
     void *native_lib;
     void (*native_shutdown)(void);
     void *native_api;
+    uint32_t native_abi_min, native_abi_max;  // manifest/export declared range; 0 = unspecified
+    uint32_t native_abi_version;               // view actually passed to rmod_init (13 or 17)
     char *locales[8];  // locales/<code>.ini contents, or NULL
     int active, failed;
     int error_count;

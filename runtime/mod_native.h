@@ -22,6 +22,9 @@
 //       Optional. Called before the library is unloaded (hooks/settings/events are removed by the host).
 //   RM_NATIVE_EXPORT const char *rmod_last_error(void);
 //       Optional. Return a static error string when rmod_init fails.
+//   RM_NATIVE_EXPORT uint32_t rmod_abi_min(void) / rmod_abi_max(void);
+//       Optional (new). Declare the native ABI range this mod was built for. Unspecified: host supplies v17 (fallback
+//       v13 if init fails). A failed rmod_init during fallback must have no side effects.
 //
 // A native callback crash is reported with exit code 25 and attributed to the mod (runtime/exitcode.h).
 // v3 adds text/float/action settings, config_get_text/float, guest bytes/call/scan, patches and point_addr.
@@ -44,6 +47,14 @@ extern "C" {
 #endif
 
 #define RM_NATIVE_API_VERSION 17
+// ABI compatibility policy (docs/RUNTIME-MODS-NATIVE-ABI-POLICY.md): v17 layout is FROZEN; future APIs are added at
+// the END of RmHostApi (version bump) or as separate exports. Native mods may declare a supported range via mod.ini
+// `native_abi_min`/`native_abi_max` or exports `uint32_t rmod_abi_min(void)`/`rmod_abi_max(void)`; undeclared mods get
+// v17 (with v13 fallback). Check fields before use: (api->version >= 18 && api->size >= ...) or RM_HOST_HAS_FIELD.
+#define RM_NATIVE_ABI_MIN 13
+#define RM_NATIVE_ABI_MAX RM_NATIVE_API_VERSION
+#define RM_HOST_HAS_FIELD(api, field) \
+    ((api)->size >= offsetof(RmHostApi, field) + sizeof(((const RmHostApi *)0)->field))
 
 #ifdef _WIN32
 #define RM_NATIVE_EXPORT __declspec(dllexport)

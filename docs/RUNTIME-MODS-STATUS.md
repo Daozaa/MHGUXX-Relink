@@ -206,3 +206,10 @@
 - 新增 [`RUNTIME-MODS-NATIVE-ABI-POLICY.md`](RUNTIME-MODS-NATIVE-ABI-POLICY.md)：v17 布局冻结；以后只允许末尾追加或独立导出；
   v17/v13 兼容视图 + `native_abi_min/max` 协商；旧 mod 默认 v17；v18 候选能力（call origin、浮点参数/返回值、>8 参数
   guest_call、多浮点返回、虚表/HUD）建议签名与 PR 拆分；含外部作者通知与每版检查清单。面向「凌光盾斧」迁移贡献者。
+
+## Native ABI 兼容基础设施落地（2026-12-24）
+
+- `runtime/mod_native.h`：`RM_NATIVE_ABI_MIN/MAX`、`RM_HOST_HAS_FIELD`、`rmod_abi_min/max` 导出约定（v17 布局未变）。
+- `runtime/runtime_mod.c`：v17(992B)/v13(944B) 兼容视图；`mod.ini native_abi_min/max` 或导出声明范围；未声明默认 v17→v13 回退；
+  无交集明确报错；日志 `[rm] <id>: native ABI vN (size=...)`。夹具 `tests/native_abi_mod.c`；实机 run78/79 验证 5 loaded/1 failed；
+  `make ci` 551 checks、valgrind 471/0。`docs/RUNTIME-MODS-NATIVE-ABI-POLICY.md` 已更新为“政策 + 已实现”。

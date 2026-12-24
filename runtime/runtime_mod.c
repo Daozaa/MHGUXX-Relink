@@ -3989,6 +3989,7 @@ typedef struct {
 typedef struct {
     char id[32], name[64], version[16], kind[16], lua[128], native[128], wasm[128], aot[128], aot_x86_64[128], aot_aarch64[128], engine[16];
     uint32_t api;
+    uint32_t native_abi_min, native_abi_max;
     uint64_t memory_max, instruction_limit;
     int timeout_ms;
     int jit;  // 2 auto, 1 on, 0 off
@@ -4323,6 +4324,8 @@ static int parse_manifest(const char *path, RmManifest *mf, char *err, size_t er
         else if (!strcmp(k, "aot_aarch64")) snprintf(mf->aot_aarch64, sizeof mf->aot_aarch64, "%s", v);
         else if (!strcmp(k, "engine")) snprintf(mf->engine, sizeof mf->engine, "%s", v);
         else if (!strcmp(k, "api")) mf->api = (uint32_t)strtoul(v, NULL, 10);
+        else if (!strcmp(k, "native_abi_min")) mf->native_abi_min = (uint32_t)strtoul(v, NULL, 10);
+        else if (!strcmp(k, "native_abi_max")) mf->native_abi_max = (uint32_t)strtoul(v, NULL, 10);
         else if (!strcmp(k, "game")) { game_seen = 1; if (strcmp(v, RM_GAME_VERSION)) { snprintf(err, errsz, "game version '%s' is not %s", v, RM_GAME_VERSION); free(buf); return -1; } }
         else if (!strcmp(k, "memory_max")) { if (parse_size(v, &mf->memory_max) != 0) { snprintf(err, errsz, "bad memory_max '%s'", v); free(buf); return -1; } }
         else if (!strcmp(k, "instruction_limit")) mf->instruction_limit = strtoull(v, NULL, 10);
@@ -4423,37 +4426,97 @@ static void native_close_lib(void *lib) { if (lib) dlclose(lib); }
 static const char *native_dl_error(void) { const char *e = dlerror(); return e ? e : "dlopen failed"; }
 #endif
 
+// v13 view: exact 944-byte RmHostApi layout before v15/v16/v17 inserted 6 pointers in the middle. Built from the
+// v17 table by segment copies (compile-time offset asserts below); old mods (e.g. ones that only know v13) receive it.
+typedef struct { uint8_t bytes[944]; } RmHostApiV13;
+_Static_assert(sizeof(RmHostApi) == 992, "v17 RmHostApi size changed; update views/tests");
+_Static_assert(offsetof(RmHostApi, call_next) == 176 && offsetof(RmHostApi, data_delete) == 600 &&
+               offsetof(RmHostApi, guest_scan) == 912, "v17 layout changed; update v13/v17 views");
+static void build_api_v13(const RmHostApi *src, RmHostApiV13 *out) {
+    memset(out, 0, sizeof *out);
+    memcpy(out->bytes + 0, (const uint8_t *)src + 0, 168);     // up to before call_next (skips hit_context at 168)
+    memcpy(out->bytes + 168, (const uint8_t *)src + 176, 392); // call_next .. data_write (skips shared_* at 568)
+    memcpy(out->bytes + 560, (const uint8_t *)src + 600, 304); // data_delete .. guest_exec (skips guest_call_fp at 904)
+    memcpy(out->bytes + 864, (const uint8_t *)src + 912, 80);  // guest_scan .. end
+    uint32_t size = 944, version = 13;
+    memcpy(out->bytes + 0, &size, 4);
+    memcpy(out->bytes + 4, &version, 4);
+}
+
+// Compatibility views supported by this host. v17 is the current table; v13 is the legacy view. Future append-only
+// versions extend the table at the end: a vN view is the prefix of the newest table, and older views stay here.
+static void *make_native_api_view(RmMod *m, uint32_t version) {
+    if (version == 17) {
+        RmHostApi *api = malloc(sizeof *api);
+        if (!api) return NULL;
+        *api = g_native_api;
+        api->version = 17, api->size = (uint32_t)sizeof *api, api->ctx = m;
+        return api;
+    }
+    if (version == 13) {
+        RmHostApiV13 *v = malloc(sizeof *v);
+        if (!v) return NULL;
+        build_api_v13(&g_native_api, v);
+        void *ctx = m;
+        memcpy(v->bytes + 8, &ctx, sizeof ctx);  // ctx is at offset 8 in both v13 and v17
+        return v;
+    }
+    return NULL;
+}
+
 static int init_native(RmMod *m, char *err, size_t errsz) {
     typedef int (*RmInitFn)(const RmHostApi *);
     typedef void (*RmShutdownFn)(void);
     typedef const char *(*RmErrFn)(void);
+    typedef uint32_t (*RmAbiFn)(void);
     void *lib = native_open_lib(m->native_path);
     if (!lib) { snprintf(err, errsz, "cannot load %s: %s", m->native_path, native_dl_error()); return -1; }
     RmInitFn init = (RmInitFn)native_sym(lib, "rmod_init");
     if (!init) { snprintf(err, errsz, "missing export rmod_init in %s", m->native_path); native_close_lib(lib); return -1; }
-    RmHostApi *api = malloc(sizeof *api);
-    if (!api) { snprintf(err, errsz, "out of memory"); native_close_lib(lib); return -1; }
-    *api = g_native_api;
-    api->ctx = m;
-    m->native_lib = lib;
-    m->native_api = api;
-    RmMod *prev_run = (RmMod *)g_native_running;
-    g_native_running = m;
-    int rc = init(api);
-    g_native_running = prev_run;
-    if (rc != 0) {
-        const char *msg = NULL;
-        RmErrFn ef = (RmErrFn)native_sym(lib, "rmod_last_error");
-        if (ef) msg = ef();
-        snprintf(err, errsz, "%s", (msg && *msg) ? msg : "rmod_init returned an error");
+    RmErrFn ef = (RmErrFn)native_sym(lib, "rmod_last_error");
+    // Declared range: exports win over mod.ini; both 0 = unspecified (legacy behavior: v17 then v13 fallback).
+    RmAbiFn fmin = (RmAbiFn)native_sym(lib, "rmod_abi_min"), fmax = (RmAbiFn)native_sym(lib, "rmod_abi_max");
+    uint32_t req_min = 0, req_max = 0;
+    if (fmin && fmax) { req_min = fmin(); req_max = fmax(); }
+    else if (m->native_abi_min || m->native_abi_max) { req_min = m->native_abi_min; req_max = m->native_abi_max; }
+    if (req_min && !req_max) req_max = req_min;
+    if (req_max && !req_min) req_min = req_max;
+    if (req_min > req_max) { snprintf(err, errsz, "bad native ABI range v%u..v%u", req_min, req_max); native_close_lib(lib); return -1; }
+    uint32_t cand[2] = {17, 13};
+    int ncand = 0;
+    if (req_min || req_max) {
+        if (req_max >= 17 && req_min <= 17) cand[ncand++] = 17;
+        if (req_max >= 13 && req_min <= 13) cand[ncand++] = 13;
+        if (!ncand) {
+            snprintf(err, errsz, "no compatible native ABI: mod needs v%u..v%u, host supports v13 and v17", req_min, req_max);
+            native_close_lib(lib); return -1;
+        }
+    } else { cand[0] = 17, cand[1] = 13, ncand = 2; }
+    const char *last = NULL;
+    for (int i = 0; i < ncand; i++) {
+        void *api = make_native_api_view(m, cand[i]);
+        if (!api) { snprintf(err, errsz, "out of memory"); native_close_lib(lib); return -1; }
+        m->native_lib = lib;
+        m->native_api = api;
+        RmMod *prev_run = (RmMod *)g_native_running;
+        g_native_running = m;
+        int rc = init((const RmHostApi *)api);
+        g_native_running = prev_run;
+        if (rc == 0) {
+            m->native_shutdown = (RmShutdownFn)native_sym(lib, "rmod_shutdown");
+            m->native_abi_version = cand[i];
+            LOG("[rm] %s: native ABI v%u (size=%u%s)\n", m->id, cand[i], cand[i] == 17 ? 992u : 944u,
+                req_min ? " declared" : "");
+            return 0;
+        }
+        last = ef ? ef() : NULL;
+        free(api);
         m->native_lib = NULL;
         m->native_api = NULL;
-        free(api);
-        native_close_lib(lib);
-        return -1;
     }
-    m->native_shutdown = (RmShutdownFn)native_sym(lib, "rmod_shutdown");
-    return 0;
+    snprintf(err, errsz, "%s", (last && *last) ? last : "rmod_init returned an error");
+    native_close_lib(lib);
+    return -1;
 }
 
 static void close_native(RmMod *m) {
@@ -4541,7 +4604,11 @@ static int init_mod(const char *id, const RmManifest *mf, char *err, size_t errs
     snprintf(m->dir, sizeof m->dir, "%s/%s", H->dir, id);
     m->is_native = !strcmp(mf->kind, "native");
     m->is_wasm = !strcmp(mf->kind, "wasm");
-    if (m->is_native) snprintf(m->native_path, sizeof m->native_path, "%s/%s", m->dir, mf->native);
+    if (m->is_native) {
+        snprintf(m->native_path, sizeof m->native_path, "%s/%s", m->dir, mf->native);
+        m->native_abi_min = mf->native_abi_min;
+        m->native_abi_max = mf->native_abi_max;
+    }
     else if (m->is_wasm) {
         int aot = 0;
         const char *sel = wasm_select(mf, &aot);
