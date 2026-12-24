@@ -29,6 +29,9 @@ static int set_env(const char *k, const char *v) { return setenv(k, v, 1); }
 #include "runtime_mod.h"
 #include "runtime_mod_internal.h"
 #include "runtime_mod_ui.h"
+#include "mod_native_resources.h"
+
+extern int rm_native_guest_arena_stats(RmGuestArenaStats *out);
 
 static int checks, fails;
 #define CHECK(c) do { checks++; if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
@@ -103,6 +106,7 @@ static uint32_t g_fake_hle_next;
 uint32_t hle_try_alloc(uint32_t size) {
     uint32_t a = g_fake_hle_next ? g_fake_hle_next : 0x240000u;
     g_fake_hle_next = a + ((size + 63u) & ~63u);
+    memset(G2H(a), 0, g_fake_hle_next - a);
     return a;
 }
 static int g_interp_exec_runs;
@@ -1641,6 +1645,51 @@ static void test_ui_panel(void) {
     CHECK(runtime_mods_ui_panel_count() == 0);
 }
 
+static void test_guest_arena(void) {
+    printf("\n== guest arena: reuse, split at capacity, gaps and coalescing ==\n");
+    start(NULL, 0);
+    uint32_t saved = g_fake_hle_next;
+    g_fake_hle_next = 0x14000000u;
+    RmGuestArenaStats stats = { .size = sizeof stats, .version = 2 };
+    CHECK(rm_native_guest_arena_stats(&stats) < 0 && stats.version == 2);
+    stats.version = 1;
+    stats.size--;
+    CHECK(rm_native_guest_arena_stats(&stats) < 0);
+    stats.size++;
+    CHECK(!rm_host_guest_alloc(NULL, 0));
+    CHECK(!rm_host_guest_alloc(NULL, (16u << 20) + 1));
+    uint32_t a[64];
+    for (int i = 0; i < 64; i++)
+        a[i] = rm_host_guest_alloc(NULL, i == 0 ? 1024 : i == 2 ? 256 : 1);
+    CHECK(a[0] == 0x14000000u && a[63] == a[0] + 1024 + 256 + 61 * 64);
+    ST32(a[2], 0x12345678);
+    CHECK(rm_host_guest_free(NULL, a[0] + 64) < 0);
+    CHECK(!rm_host_guest_free(NULL, a[0]) && !rm_host_guest_free(NULL, a[2]));
+    CHECK(rm_host_guest_free(NULL, a[2]) < 0);
+    CHECK(rm_host_guest_alloc(NULL, 129) == a[2] && !LD32(a[2]));
+    CHECK(!rm_native_guest_arena_stats(&stats) && stats.live_blocks == 63 && stats.free_blocks == 2);
+    CHECK(stats.reusable_bytes == 1088 && stats.largest_free == 1024);
+    for (int i = 0; i < 64; i += 2) if (i) CHECK(!rm_host_guest_free(NULL, a[i]));
+    for (int i = 1; i < 64; i += 2) CHECK(!rm_host_guest_free(NULL, a[i]));
+    uint32_t end = g_fake_hle_next;
+    int ok = 1;
+    for (int i = 1; i <= 4096; i++) {
+        uint32_t b = rm_host_guest_alloc(NULL, (unsigned)i);
+        if (b != a[0] || rm_host_guest_free(NULL, b)) { ok = 0; break; }
+    }
+    CHECK(ok && g_fake_hle_next == end);
+    CHECK(!rm_native_guest_arena_stats(&stats) && !stats.live_bytes && stats.free_blocks == 1);
+    CHECK(stats.largest_free == end - a[0]);
+    uint32_t gap = hle_try_alloc(64);
+    ST32(gap, 123);
+    uint32_t big = rm_host_guest_alloc(NULL, 16u << 20);
+    CHECK(big == gap + 64 && !rm_host_guest_free(NULL, big));
+    CHECK(!rm_native_guest_arena_stats(&stats) && stats.free_blocks == 2 && stats.largest_free == (16u << 20));
+    CHECK(LD32(gap) == 123);
+    stop();
+    g_fake_hle_next = saved;
+}
+
 static void test_guest_call(void) {
     printf("\n== guest_call from a hook (host -> recompiled function) ==\n");
     const char *ids[] = {"guest-call"};
@@ -2890,6 +2939,9 @@ int main(int argc, char **argv) {
     void *fake_got = guest_map((uintptr_t)(GUEST_BASE + 0x460000ull), 0x10000);
     if (!fake_got) { perror("map fake GOT region"); return 2; }
     memset(fake_got, 0, 0x10000);
+    if (!guest_map((uintptr_t)(GUEST_BASE + 0x14000000ull), 0x1010000)) {
+        perror("map guest arena"); return 2;
+    }
 #endif
     remove("obj/runtime-mod-test/trust-io.txt");
     mkdir("obj/runtime-mod-test/save", 0755);
@@ -2997,6 +3049,7 @@ int main(int argc, char **argv) {
     test_setting_types();
     test_addr_hooks();
     test_guest_call();
+    test_guest_arena();
     test_fp_call();
     test_empty_rm_originals();
     test_hit_settle();

@@ -22,6 +22,7 @@
 #include "romfs.h"
 #include "runtime_mod_ui.h"
 #include "mod_native.h"
+#include "mod_native_resources.h"
 #include "settings_locale.h"
 
 #ifdef _WIN32
@@ -2969,57 +2970,90 @@ static RmGuestBlock *guest_block_at(uint32_t addr) {
             return &H->guest_blocks[i];
     return NULL;
 }
+// hle_try_alloc is a monotone bump allocator. Keep blocks in address order,
+// including when splitting. Other HLE allocations can leave gaps between them.
+RM_NATIVE_EXPORT int rm_native_guest_arena_stats(RmGuestArenaStats *out) {
+    if (!out || out->version != 1 || out->size < sizeof *out) return -1;
+    RmGuestArenaStats s = { .size = sizeof s, .version = 1 };
+    pthread_mutex_lock(&g_guest_arena_lock);
+    for (int i = 0; i < H->nguest_blocks; i++) {
+        const RmGuestBlock *b = &H->guest_blocks[i];
+        if (b->used) {
+            s.live_bytes += b->size;
+            s.live_blocks++;
+        } else {
+            s.reusable_bytes += b->size;
+            s.free_blocks++;
+            if (b->size > s.largest_free) s.largest_free = b->size;
+        }
+    }
+    pthread_mutex_unlock(&g_guest_arena_lock);
+    *out = s;
+    return 0;
+}
+
 uint32_t rm_host_guest_alloc(RmMod *mod, uint32_t size) {
     (void)mod;
     if (!size || size > 16u * 1024u * 1024u) { set_error("guest_alloc: size must be 1..16MiB"); return 0; }
     uint32_t need = (size + 63u) & ~63u;
-    if (need < 64) need = 64;
     pthread_mutex_lock(&g_guest_arena_lock);
+    int best = -1;
     for (int i = 0; i < H->nguest_blocks; i++) {
-        RmGuestBlock *b = &H->guest_blocks[i];
+        const RmGuestBlock *b = &H->guest_blocks[i];
         if (b->used || b->size < need) continue;
-        uint32_t a = b->addr;
-        if (b->size >= need + 64) {
-            RmGuestBlock *nb = vec_grow_contig((void **)&H->guest_blocks, &H->nguest_blocks, &H->cap_guest_blocks, sizeof *nb);
-            if (nb) {
-                nb->addr = a + need;
-                nb->size = b->size - need;
-                nb->used = 0;
-                H->nguest_blocks++;
-                H->guest_blocks[i].size = need;
-            }
-        }
-        H->guest_blocks[i].used = 1;
-        memset(G2H(a), 0, need);
-        pthread_mutex_unlock(&g_guest_arena_lock);
-        return a;
+        if (best < 0 || b->size < H->guest_blocks[best].size) best = i;
+        if (b->size == need) break;
     }
-    uint32_t a = hle_try_alloc(need);
-    if (!a) { pthread_mutex_unlock(&g_guest_arena_lock); set_error("guest_alloc: guest heap exhausted (64MiB HLE heap shared; freed blocks are reused)"); return 0; }
-    RmGuestBlock *b = vec_grow_contig((void **)&H->guest_blocks, &H->nguest_blocks, &H->cap_guest_blocks, sizeof *b);
-    if (!b) { pthread_mutex_unlock(&g_guest_arena_lock); set_error("guest_alloc: out of memory"); return 0; }
-    b->addr = a; b->size = need; b->used = 1;
-    H->nguest_blocks++;
-    memset(G2H(a), 0, need);
+    // Reserve bookkeeping before consuming HLE memory. Never retain pointers
+    // into the array across vec_grow_contig (it may realloc).
+    if (best < 0 || H->guest_blocks[best].size != need) {
+        if (!vec_grow_contig((void **)&H->guest_blocks, &H->nguest_blocks,
+                             &H->cap_guest_blocks, sizeof(RmGuestBlock))) {
+            pthread_mutex_unlock(&g_guest_arena_lock);
+            return 0;
+        }
+    }
+    RmGuestBlock *blocks = H->guest_blocks;
+    uint32_t a;
+    if (best < 0) {
+        a = hle_try_alloc(need);  // already zero-filled
+        if (!a) {
+            pthread_mutex_unlock(&g_guest_arena_lock);
+            set_error("guest_alloc: guest heap exhausted (64MiB HLE heap shared; freed blocks are reused)");
+            return 0;
+        }
+        best = H->nguest_blocks++;
+    } else {
+        a = blocks[best].addr;
+        if (blocks[best].size > need) {
+            int tail = H->nguest_blocks - best - 1;
+            if (tail) memmove(blocks + best + 2, blocks + best + 1, (size_t)tail * sizeof *blocks);
+            blocks[best + 1] = (RmGuestBlock){a + need, blocks[best].size - need, 0};
+            H->nguest_blocks++;
+        }
+        memset(G2H(a), 0, need);
+    }
+    blocks[best] = (RmGuestBlock){a, need, 1};
     pthread_mutex_unlock(&g_guest_arena_lock);
     return a;
 }
+
 int rm_host_guest_free(RmMod *mod, uint32_t addr) {
     (void)mod;
     if (!addr) { set_error("guest_free: null address"); return -1; }
     pthread_mutex_lock(&g_guest_arena_lock);
+    RmGuestBlock *blocks = H->guest_blocks;
     for (int i = 0; i < H->nguest_blocks; i++) {
-        RmGuestBlock *b = &H->guest_blocks[i];
-        if (!b->used || b->addr != addr) continue;
-        b->used = 0;
-        for (int changed = 1; changed; ) {
-            changed = 0;
-            for (int j = 0; j < H->nguest_blocks; j++) {
-                RmGuestBlock *o = &H->guest_blocks[j];
-                if (o == b || o->used || !o->size) continue;
-                if (b->addr + b->size == o->addr) { b->size += o->size; o->size = 0; changed = 1; }
-                else if (o->addr + o->size == b->addr) { b->addr = o->addr; b->size += o->size; o->size = 0; changed = 1; }
-            }
+        if (!blocks[i].used || blocks[i].addr != addr) continue;
+        int first = i, last = i;
+        if (i && !blocks[i-1].used && blocks[i-1].addr + blocks[i-1].size == addr) first--;
+        if (i+1 < H->nguest_blocks && !blocks[i+1].used && addr + blocks[i].size == blocks[i+1].addr) last++;
+        blocks[first].used = 0;
+        blocks[first].size = blocks[last].addr + blocks[last].size - blocks[first].addr;
+        if (last > first) {
+            int tail = H->nguest_blocks - last - 1;
+            if (tail) memmove(blocks + first + 1, blocks + last + 1, (size_t)tail * sizeof *blocks);
+            H->nguest_blocks -= last - first;
         }
         pthread_mutex_unlock(&g_guest_arena_lock);
         return 0;
