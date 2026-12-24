@@ -2111,9 +2111,12 @@ int rm_host_ui_page_add(RmMod *mod, const char *title, int fn_ref, int is_native
     if (out_handle) *out_handle = h;
     return 0;
 }
+// Overlay indices enumerate visible panels. Only mod-facing handles index
+// the backing array directly, which may contain closed or disabled panels.
+static RmUiPanel *ui_panel_at(int index);
 int runtime_mods_ui_panel_page(int index) {
-    if (index < 0 || index >= H->npanels || !H->panels[index]->active) return 0;
-    return H->panels[index]->page ? 1 : 0;
+    RmUiPanel *p = ui_panel_at(index);
+    return p && p->page;
 }
 int rm_host_ui_panel_remove(RmMod *mod, int handle) {
     if (handle < 1 || handle > H->npanels) { set_error("invalid ui panel handle"); return -1; }
@@ -2126,24 +2129,26 @@ static void remove_mod_ui(RmMod *m) {
     for (int i = 0; i < H->npanels; i++) if (H->panels[i]->mod == m) H->panels[i]->active = 0;
 }
 int runtime_mods_ui_panel_input(int index) {
-    if (index < 0 || index >= H->npanels || !H->panels[index]->active) return 1;
-    return H->panels[index]->input ? 1 : 0;
+    RmUiPanel *p = ui_panel_at(index);
+    return !p || p->input;
 }
 int runtime_mods_ui_input_any(void) {
     for (int i = 0; i < H->npanels; i++)
-        if (H->panels[i]->active && H->panels[i]->input) return 1;
+        if (H->panels[i]->active && H->panels[i]->input && !mod_skip(H->panels[i]->mod)) return 1;
     return 0;
 }
 int runtime_mods_ui_panel_pos(int index, float *x, float *y) {
-    if (index < 0 || index >= H->npanels || !H->panels[index]->active || !H->panels[index]->has_pos) return 0;
-    if (x) *x = H->panels[index]->pos_x;
-    if (y) *y = H->panels[index]->pos_y;
+    RmUiPanel *p = ui_panel_at(index);
+    if (!p || !p->has_pos) return 0;
+    if (x) *x = p->pos_x;
+    if (y) *y = p->pos_y;
     return 1;
 }
 int runtime_mods_ui_panel_size(int index, float *w, float *h) {
-    if (index < 0 || index >= H->npanels || !H->panels[index]->active || !H->panels[index]->has_size) return 0;
-    if (w) *w = H->panels[index]->w;
-    if (h) *h = H->panels[index]->h;
+    RmUiPanel *p = ui_panel_at(index);
+    if (!p || !p->has_size) return 0;
+    if (w) *w = p->w;
+    if (h) *h = p->h;
     return 1;
 }
 int runtime_mods_ui_panel_count(void) {

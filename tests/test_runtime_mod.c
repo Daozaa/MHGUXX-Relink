@@ -2777,6 +2777,15 @@ static void test_native_p4(void) {
     CHECK(strstr(g_notice_text, "down=1 pressed=1 key=Space mouse=100.5/1/1 btn2=1 guest=1/42 sticks=-1.0/0.0/1.0/0.0 touch=1/320/240 fp=1") != NULL);
     CHECK(g_in_mouse_free == 0);
     CHECK(runtime_mods_error_count("native-p4") == 0);
+    // Removing the HUD shifts the visible page to index 0, not its handle.
+    runtime_mods_ui_panel_close(0);
+    CHECK(runtime_mods_ui_panel_count() == 1 && runtime_mods_ui_panel_page(0));
+    CHECK(runtime_mods_ui_panel_input(0) && runtime_mods_ui_input_any());
+    CHECK(runtime_mods_ui_panel_pos(0, &px, &py) && px == 0 && py == 0);
+    CHECK(runtime_mods_ui_panel_size(0, &pw, &ph) && pw == 1280 && ph == 720);
+    CHECK(!runtime_mods_ui_panel_page(1) && !runtime_mods_ui_panel_size(1, NULL, NULL));
+    runtime_mods_ui_panel_close(0);
+    CHECK(!runtime_mods_ui_panel_count() && !runtime_mods_ui_input_any());
     stop();
     CHECK(!rm_native_query_interface(&q));
 }
