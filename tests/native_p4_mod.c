@@ -1,9 +1,16 @@
 // P4.3 native ABI v9 probe mod: keybind rows, RomFS read, TCP/UDP loopback, HUD panel, input snapshot.
 #include "mod_native.h"
+#include "mod_native_resources.h"
 #include <stdio.h>
 #include <string.h>
 
 static int g_frame_done;
+
+RM_NATIVE_EXPORT const RmInterfaceHeader *rmod_query_interface(const char *name, uint32_t abi) {
+    static const RmInterfaceHeader table = { sizeof table, 1 };
+    (void)abi;  // Return a fixed version to exercise host-side validation.
+    return !strcmp(name, "probe") ? &table : NULL;
+}
 
 static void on_panel(const RmHostApi *api, void *user) {
     (void)user;

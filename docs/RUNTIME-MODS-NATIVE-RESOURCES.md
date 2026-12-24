@@ -35,3 +35,19 @@ with a valid CPU and enough guest stack for the callee. The host checks
 4 KiB below the argument area. Guest writes and other game side effects
 persist. Recursive use is rejected. The v17 guest_call, guest_call_fp,
 guest_exec and script bindings retain their original limits.
+
+## rm_native_query_interface
+
+An optional provider exports
+`RM_NATIVE_EXPORT const RmInterfaceHeader *rmod_query_interface(const char *name, uint32_t abi)`.
+Return a pointer to the first member of a static immutable function table
+beginning with `RmInterfaceHeader`, or NULL. Do not query other interfaces
+while resolving one. Only the named, active native mod is consulted.
+
+Consumers resolve `rm_native_query_interface` on the host. Supply the mod ID,
+interface name, exact ABI and minimum usable table size. The host returns
+NULL for an absent provider, unsupported ABI, short table or shutdown.
+Declare a dependency for init-time use or query from a game-thread callback
+after all mods have loaded. Use the table synchronously, check for absence,
+and do not hold pointers across callbacks. This discovery API provides no
+sandbox, load-on-demand, lifetime extension or hot unloading.

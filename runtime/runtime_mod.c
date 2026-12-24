@@ -261,6 +261,7 @@ struct RmHost {
 
 static RmHost g_host;
 static RmHost *H = &g_host;
+static int g_interfaces_closing;
 
 static void set_error(const char *fmt, ...);
 void rm_host_set_error(const char *fmt, ...);
@@ -4477,6 +4478,33 @@ static int init_native(RmMod *m, char *err, size_t errsz) {
 static void close_native(RmMod *m) { (void)m; }
 #endif
 
+// Providers explicitly opt in. Never open additional libraries, resolve
+// arbitrary symbols from consumer input or return failed/disabled providers.
+RM_NATIVE_EXPORT const RmInterfaceHeader *rm_native_query_interface(const RmInterfaceQuery *q) {
+#if RM_NATIVE_DESKTOP
+    static _Thread_local int querying;
+    if (!H->initialized || g_interfaces_closing || querying || !q || q->version != 1 ||
+        q->size < sizeof *q || !q->mod_id || !*q->mod_id || !q->name || !*q->name ||
+        !q->abi || q->min_size < sizeof(RmInterfaceHeader)) return NULL;
+    for (int i = 0; i < H->nmods; i++) {
+        RmMod *m = H->mods[i];
+        if (mod_skip(m) || !m->is_native || !m->native_lib || m->failed || strcmp(m->id, q->mod_id)) continue;
+        RmProviderQueryFn get = (RmProviderQueryFn)native_sym(m->native_lib, "rmod_query_interface");
+        if (!get) return NULL;
+        RmMod *prev = (RmMod *)g_native_running;
+        g_native_running = m;
+        querying = 1;
+        const RmInterfaceHeader *table = get(q->name, q->abi);
+        querying = 0;
+        g_native_running = prev;
+        return table && table->abi == q->abi && table->size >= q->min_size ? table : NULL;
+    }
+#else
+    (void)q;
+#endif
+    return NULL;
+}
+
 // ----------------------------------------------------------------------------- init / rollback / resolution
 
 static void remove_mod_bits(RmMod *m) {
@@ -4812,6 +4840,7 @@ void runtime_mods_init(const char *port_version) {
 
 void runtime_mods_shutdown(void) {
     if (!H->initialized) return;
+    g_interfaces_closing = 1;
     for (int i = 0; i < H->nmods; i++) {
         RmMod *m = H->mods[i];
         if (m->active || m->failed) {
@@ -4858,6 +4887,7 @@ void runtime_mods_shutdown(void) {
     H->q_count = H->q_head = 0;
     H->active = 0;
     H->initialized = 0;
+    g_interfaces_closing = 0;
     g_interp_insn_hook = NULL;
     g_interp_insn_after = NULL;
     g_interp_insn_need_interp = NULL;

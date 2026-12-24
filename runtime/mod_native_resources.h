@@ -24,3 +24,15 @@ typedef struct {
 } RmGuestCallEx;
 
 typedef int (*RmNativeGuestCallExFn)(RmGuestCallEx *call);
+
+// Optional native-to-native interfaces. Game thread only. The provider owns
+// the returned immutable table. Consume immediately, never retain on unload.
+typedef struct {
+    uint32_t size, version;  // sizeof(RmInterfaceQuery), 1
+    const char *mod_id, *name;
+    uint32_t abi, min_size;  // requested provider ABI and table prefix
+} RmInterfaceQuery;
+typedef struct { uint32_t size, abi; } RmInterfaceHeader;
+typedef const RmInterfaceHeader *(*RmNativeQueryInterfaceFn)(const RmInterfaceQuery *query);
+// Optional provider export: rmod_query_interface. Return NULL if unsupported.
+typedef const RmInterfaceHeader *(*RmProviderQueryFn)(const char *name, uint32_t abi);

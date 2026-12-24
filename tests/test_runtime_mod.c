@@ -33,6 +33,7 @@ static int set_env(const char *k, const char *v) { return setenv(k, v, 1); }
 
 extern int rm_native_guest_arena_stats(RmGuestArenaStats *out);
 extern int rm_native_guest_call_ex(RmGuestCallEx *call);
+extern const RmInterfaceHeader *rm_native_query_interface(const RmInterfaceQuery *q);
 
 static int checks, fails;
 #define CHECK(c) do { checks++; if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
@@ -2731,6 +2732,19 @@ static void test_native_p4(void) {
     g_notice_text[0] = 0;
     start(ids, 1);
     printf("native-p4: loaded=%d failed=%d err=%s\n", runtime_mods_loaded_count(), runtime_mods_failed_count(), runtime_mods_last_init_error());
+    RmInterfaceQuery q = { sizeof q, 1, "native-p4", "probe", 1, sizeof(RmInterfaceHeader) };
+    CHECK(rm_native_query_interface(&q) != NULL);
+    q.min_size++;
+    CHECK(!rm_native_query_interface(&q));
+    q.min_size--; q.abi++;
+    CHECK(!rm_native_query_interface(&q));
+    q.abi--; q.name = "absent";
+    CHECK(!rm_native_query_interface(&q));
+    q.name = "probe"; q.mod_id = "absent";
+    CHECK(!rm_native_query_interface(&q));
+    q.mod_id = "native-p4"; q.size--;
+    CHECK(!rm_native_query_interface(&q));
+    q.size++;
     CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
     CHECK(runtime_mods_ui_panel_count() == 2 && runtime_mods_ui_panel_input(0) == 0 && runtime_mods_ui_panel_page(0) == 0);
     CHECK(runtime_mods_ui_panel_input(1) == 1 && runtime_mods_ui_panel_page(1) == 1);
@@ -2764,6 +2778,7 @@ static void test_native_p4(void) {
     CHECK(g_in_mouse_free == 0);
     CHECK(runtime_mods_error_count("native-p4") == 0);
     stop();
+    CHECK(!rm_native_query_interface(&q));
 }
 
 static void test_save_api(void) {
