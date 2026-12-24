@@ -51,7 +51,7 @@ EXPORTS = ["rm_ui_bind", "room_join", "room_leave", "room_connected", "room_set_
            "ryu_server_count", "g_config", "ldn_scan_snapshot",
            # native NVN/shader Runtime Mods (Anime Toon 10.x): they register HLE routes via these exports
            "hle_lookup_impl", "hle_register", "rm_native_guest_arena_stats", "rm_native_guest_call_ex",
-           "rm_native_query_interface"]
+           "rm_native_query_interface", "rm_native_panel_focus_v1", "rm_native_forge_v1"]
 
 
 class PE:

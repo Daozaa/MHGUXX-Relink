@@ -180,6 +180,7 @@ typedef struct {
     float pos_x, pos_y;
     int has_size;   // optional explicit size (HUD: content is raw draw list, so auto-resize cannot see it)
     float w, h;
+    uint64_t focus_seq;  // opt-in, suspend the settings page while editing
     int page;       // 1 = full-page view (rm.ui_page): fills the overlay, title bar with close, captures input
     RmMod *mod;
     char title[96];
@@ -2114,6 +2115,17 @@ int rm_host_ui_page_add(RmMod *mod, const char *title, int fn_ref, int is_native
 // Overlay indices enumerate visible panels. Only mod-facing handles index
 // the backing array directly, which may contain closed or disabled panels.
 static RmUiPanel *ui_panel_at(int index);
+int runtime_mods_ui_panel_focus(uint64_t *seq) {
+    int index = -1, visible = 0;
+    *seq = 0;
+    for (int i = 0; i < H->npanels; ++i) {
+        RmUiPanel *p = H->panels[i];
+        if (!p->active || !p->mod->active || p->mod->hooks_disabled) continue;
+        if (p->focus_seq > *seq) { *seq = p->focus_seq; index = visible; }
+        ++visible;
+    }
+    return index;
+}
 int runtime_mods_ui_panel_page(int index) {
     RmUiPanel *p = ui_panel_at(index);
     return p && p->page;
@@ -3474,6 +3486,15 @@ static int n_setting_locale(const RmHostApi *api, const char *id, const char *la
 static int n_ui_panel_add(const RmHostApi *api, const char *title, RmActionFn fn, void *user, int *out_handle) {
     RmMod *m = native_api_mod(api);
     return m ? rm_host_ui_panel_add(m, title, 0, 1, (void *)fn, user, 0, NULL, out_handle) : -1;
+}
+// A handle is owned by one mod, unlike a transient overlay index.
+RM_NATIVE_EXPORT int rm_native_panel_focus_v1(const RmHostApi *api, int handle, int focus) {
+    RmMod *m = native_api_mod(api);
+    if (!m || handle < 1 || handle > H->npanels) return 0;
+    RmUiPanel *p = H->panels[handle - 1];
+    if (!p->active || !p->input || p->mod != m || mod_skip(m)) return 0;
+    if (focus) p->focus_seq = ++H->next_seq;
+    return 1;
 }
 static int n_ui_panel_remove(const RmHostApi *api, int handle) {
     RmMod *m = native_api_mod(api);

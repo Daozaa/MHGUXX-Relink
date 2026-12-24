@@ -14,6 +14,24 @@
 // everything else costs nothing. A hit is looked at in bad_access, off the common path.
 __thread uint32_t g_ip_pc, g_ip_last;
 __thread Cpu *g_ip_cpu;
+__thread const InterpViews *g_interp_views;
+
+// Only an opted-in guest module sees these read aliases. A call to its
+// original (or another plugin) uses real memory, including on other threads.
+static inline bool viewed_pc(uint32_t pc) {
+    return g_interp_views && pc - g_interp_views->base < g_interp_views->text;
+}
+static void *view_read(uint32_t a, unsigned size) {
+    const InterpViews *v = g_interp_views;
+    if ((v->pages & (1ull << ((a >> 12) & 63))) && viewed_pc(g_ip_pc)) {
+        for (unsigned i = 0; i < v->count; ++i) {
+            const RmScopedReadV1 *r = &v->items[i];
+            uint32_t off = a - r->address;
+            if (off < r->size && size <= r->size - off) return (void *)(r->data + off);
+        }
+    }
+    return G2H(a);
+}
 #include "kernel.h"
 
 static __attribute__((noinline, cold)) void bad_access(uint32_t a, int size, int wr) {
@@ -28,6 +46,7 @@ static __attribute__((noinline, cold)) void bad_access(uint32_t a, int size, int
 
 static inline __attribute__((always_inline)) void *gchk(uint32_t a, int size, int wr) {
     if (__builtin_expect((a < 0x10000u) | (((a & 0x7FFFFFFFu) - 0x3C000000u) < 0x08000000u), 0)) bad_access(a, size, wr);
+    if (!wr && __builtin_expect(g_interp_views != NULL, 0)) return view_read(a, size);
     return G2H(a);
 }
 #undef LD8
@@ -2056,7 +2075,7 @@ int g_interp_jit = 1;  // [Performance] JIT (ui.c sets it from the ini before an
 
 static void run_inner(Cpu *c) {
 #ifdef HAVE_JIT
-    if (!(g_interp_watch | read_hi) && jit_enabled()
+    if (!(g_interp_watch | read_hi) && !viewed_pc(c->pc) && jit_enabled()
         && !(g_interp_insn_need_interp && g_interp_insn_need_interp(c->pc))) {
         JitTls *t = jit_tls();
         if (t) {

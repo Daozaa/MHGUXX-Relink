@@ -5,10 +5,16 @@
 #include <string.h>
 
 static int g_frame_done;
+static struct {
+    RmInterfaceHeader header;
+    const RmHostApi *api;
+    int hud, page;
+} panel_probe;
 
 RM_NATIVE_EXPORT const RmInterfaceHeader *rmod_query_interface(const char *name, uint32_t abi) {
     static const RmInterfaceHeader table = { sizeof table, 1 };
     (void)abi;  // Return a fixed version to exercise host-side validation.
+    if (!strcmp(name, "panels")) return &panel_probe.header;
     return !strcmp(name, "probe") ? &table : NULL;
 }
 
@@ -116,6 +122,11 @@ RM_NATIVE_EXPORT int rmod_init(const RmHostApi *api) {
     // v13: full-page view + save transaction
     int pg = 0;
     if (api->ui_page_add(api, "P4 Page", on_page, NULL, &pg) != 0) return 20;
+    panel_probe.header.size = sizeof panel_probe;
+    panel_probe.header.abi = 1;
+    panel_probe.api = api;
+    panel_probe.hud = hp;
+    panel_probe.page = pg;
     if (api->save_tx_begin(api) != 0 || api->save_tx_status(api) != 0) return 31;
     if (api->save_tx_write(api, "save_0/native-tx.txt", "ntx", 3) != 0) return 32;
     if (api->save_tx_status(api) != 1) return 33;

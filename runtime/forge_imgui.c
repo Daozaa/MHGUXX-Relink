@@ -456,6 +456,8 @@ static const char *ig_path(uint32_t g) {
     const char *p = GP(g);
     if (!p) return NULL;
     if (!strncmp(p, "app:/", 5) || !strncmp(p, "rom:/", 5)) {
+        const char *scoped = forge_scope_asset(p);
+        if (scoped) return scoped;
         const char *h = romfs_host_path(p + 5);
         if (h) return plat_utf8_path(h, buf, sizeof buf);
         return NULL;

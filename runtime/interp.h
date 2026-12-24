@@ -4,6 +4,13 @@
 // (tools/lifter.py, tools/neon.py) instruction by instruction, so both run guest code the same way.
 #pragma once
 #include "cpu.h"
+#include "mod_native_scoped.h"
+typedef struct {
+    uint32_t base, text, count;
+    uint64_t pages;
+    RmScopedReadV1 items[RM_SCOPE_VIEWS];
+} InterpViews;
+extern __thread const InterpViews *g_interp_views;
 
 // Execute the instruction w at pc and return the address of the next one. *link is set for a branch with link
 // (BL / BLX: r14 already holds the return address).

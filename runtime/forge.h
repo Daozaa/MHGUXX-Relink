@@ -13,6 +13,7 @@ extern "C" {
 struct Cpu;
 
 // forge.c
+const char *forge_scope_asset(const char *path);  // read-only, exact guest asset name
 // printf with the guest's arguments: variadic ones from core register reg (4: none left) on, then the stack at stk
 void forge_format(char *out, size_t n, const char *fmt, struct Cpu *c, int reg, uint32_t stk);
 // the plugins' ImGui entry points: FORGE_IMGUI_INIT forge_onImGuiInit(ctx, alloc, free), FORGE_IMGUI_RENDER

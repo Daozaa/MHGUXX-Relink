@@ -29,6 +29,8 @@
 
 #include "config.h"
 #include "forge.h"
+#include "mod_native.h"
+#include "mod_native_scoped.h"
 #include "hle.h"
 #include "hle/input.h"
 #include "interp.h"
@@ -62,6 +64,7 @@ typedef struct {
 static Plugin plugins[MAX_PLUGINS];
 static int nplugins;
 static volatile bool plugins_started;  // sApp::run has given every plugin forge_onLoad / forge_onInit
+static uint32_t at_plugin = PLUGIN_BASE, at_high = PLUGIN2_BASE;
 static uint32_t main_text;
 static int log_level = 1;  // Forge LogLevel: 0 debug, 1 info, 2 warn, 3 error (MHGU_FORGE_LOG)
 
@@ -696,12 +699,19 @@ static bool hook_args(const char *fn, uint32_t out, uint32_t orig) {
     return true;
 }
 
+#include "forge_scoped.inc"
+
 // Hook forge_hook_create(void *target, void *detour, void **original): returned in memory (r0)
 HLE_FUNC("forge_hook_create", f_hook_create) {
     uint32_t out = ARG(0), target = ARG(1), detour = ARG(2), orig = ARG(3), tramp;
     if (!hook_args("forge_hook_create", out, orig)) return;
     ST32(out, target), ST32(out + 4, detour);
-    if (!hook_install(target, detour, orig != 0, &tramp)) return;
+    Scope *owner = scope_of(detour);
+    Scope *caller = scope_of(g_ip_last);
+    if (caller && owner != caller) { caller->error = RM_SCOPE_HOOK; return; }
+    if (owner) {
+        if (!scope_hook(owner, target, detour, &tramp)) return;
+    } else if (!hook_install(target, detour, orig != 0, &tramp)) return;
     ST32(out + 8, tramp);
     if (orig) ST32(orig, tramp);
 }
@@ -1016,6 +1026,12 @@ HLE_FUNC("forge_fs_getRomFsMountPoint", f_romfs_mount_point) {
     RET(s);
 }
 HLE_FUNC("forge_fs_fileExists", f_file_exists) {
+    if (scope_of(g_ip_last)) {
+        char file[520];
+        const char *path = forge_scope_asset(gstr_copy(ARG(0), file, sizeof file));
+        if (path) { RET(SDL_GetPathInfo(path, NULL)); return; }
+        if (strncmp(file, "app:/", 5) && strncmp(file, "rom:/", 5)) { RET(0); return; }
+    }
     uint32_t path = ARG(0), sp = c->r[13];
     if (!gsym("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci") || !gsym("_ZN2nn2fs9CloseFileENS0_10FileHandleE")) {
         RET(0);
@@ -1112,6 +1128,18 @@ HLE_FUNC("forge_fs_openFile", f_open_file) {  // (const char *path, ForgeOpenMod
         RET(0);
         return;
     }
+    Scope *scope = scope_of(g_ip_last);
+    if (scope) {
+        char file[520];
+        const char *asset = forge_scope_asset(gstr_copy(path, file, sizeof file));
+        if (mode != 1 || (strncmp(file, "app:/", 5) && strncmp(file, "rom:/", 5))) { RET(0); return; }
+        if (asset) {
+            uint32_t h = scope_open(scope, asset);
+            ST32(out, h);
+            RET(h != 0);
+            return;
+        }
+    }
     char name[200], who[200];
     gstr_copy(path, name, sizeof name);
     snprintf(fs_call, sizeof fs_call, "forge_fs_openFile(\"%s\", mode %u) from plugin %s", name, mode,
@@ -1138,6 +1166,14 @@ HLE_FUNC("forge_fs_openFile", f_open_file) {  // (const char *path, ForgeOpenMod
     RET(r == 0);
 }
 HLE_FUNC("forge_fs_getFileSize", f_file_size) {  // (u32 handle, s64 *outSize): nn::fs::GetFileSize(outSize, handle)
+    ScopeFile *f = scope_file(ARG(0));
+    if (f) {
+        int64_t size = f->file && f->owner == scope_of(g_ip_last) ? SDL_GetIOSize(f->file) : -1;
+        if (size < 0 || !kernel_mapped(ARG(1), 8)) { RET(0); return; }
+        ST64(ARG(1), size);
+        RET(1);
+        return;
+    }
     RET(gsym(SYM_FS_SIZE) && gcall(c, gsym(SYM_FS_SIZE), ARG(1), ARG(0), 0, 0) == 0);
 }
 HLE_FUNC("forge_fs_readFile", f_read_file) {  // (u32 handle, s64 offset, void *buffer, size_t size)
@@ -1146,6 +1182,15 @@ HLE_FUNC("forge_fs_readFile", f_read_file) {  // (u32 handle, s64 offset, void *
     if (!fn) { RET(0); return; }
     uint32_t handle = ARG(0), size = STK(1), sp = c->r[13], args[4];
     int64_t off = (int64_t)ARG64(2);
+    ScopeFile *f = scope_file(handle);
+    if (f) {
+        uint32_t dst = STK(0);
+        bool ok = f->file && f->owner == scope_of(g_ip_last) && off >= 0 &&
+            (!size || kernel_mapped(dst, size)) && SDL_SeekIO(f->file, off, SDL_IO_SEEK_SET) == off &&
+            SDL_ReadIO(f->file, G2H(dst), size) == size;
+        RET(ok);
+        return;
+    }
     char path[200], who[200];
     open_file_path(handle, path, sizeof path);
     caller_plugin(c, who, sizeof who);
@@ -1172,6 +1217,11 @@ HLE_FUNC("forge_fs_readFile", f_read_file) {  // (u32 handle, s64 offset, void *
 }
 HLE_FUNC("forge_fs_closeFile", f_close_file) {  // (u32 handle)
     uint32_t h = ARG(0);
+    ScopeFile *f = scope_file(h);
+    if (f) {
+        if (f->owner == scope_of(g_ip_last)) scope_close(f);
+        return;
+    }
     char path[200], who[200];
     snprintf(fs_call, sizeof fs_call, "forge_fs_closeFile(%s) from plugin %s", open_file_path(h, path, sizeof path),
              caller_plugin(c, who, sizeof who));
@@ -1548,18 +1598,23 @@ HLE_FUNC("__aeabi_read_tp", f_read_tp) {
 
 // ------------------------------------------------------------------ plugins
 void forge_plugins_imgui(Cpu *c, int which, uint32_t a0, uint32_t a1, uint32_t a2) {
+    scope_imgui(c, which, a0, a1, a2);
     for (int i = 0; i < nplugins; i++)
         if (plugins[i].active && plugins[i].on_imgui[which]) gcall(c, plugins[i].on_imgui[which], a0, a1, a2, 0);
 }
 
 bool forge_plugins_have(int which) {
+    for (int i = 0; i < nscopes; ++i)
+        if (scopes[i].plugin.active && scopes[i].plugin.on_imgui[which]) return true;
     for (int i = 0; i < nplugins; i++)
         if (plugins[i].active && plugins[i].on_imgui[which]) return true;
     return false;
 }
 
-int forge_plugin_titles(const char **out, int max) {  // (as Forge's list: the plugins that gave a name)
+int forge_plugin_titles(const char **out, int max) {
     int n = 0;
+    for (int i = 0; i < nscopes && n < max; ++i)
+        if (scopes[i].plugin.active) out[n++] = scopes[i].plugin.name;
     for (int i = 0; i < nplugins && n < max; i++)
         if (plugins[i].active && plugins[i].param && LD8(plugins[i].param + 6)) out[n++] = gstr(plugins[i].param + 6);
     return n;
@@ -1682,7 +1737,10 @@ static void frame_update(Cpu *c) {
     input_frame();  // (Forge reads the input when it draws, after the updates: the plugins' view is the last frame's)
     overlay_frame(c);
     c->r[0] = ret[0], c->r[1] = ret[1], c->v.f[0] = s0;
-    runtime_mods_frame(dt);  // (host.frame / host.settings_save events; independent of Forge plugins)
+    Cpu *previous = scope_cpu;
+    scope_cpu = c;
+    runtime_mods_frame(dt);
+    scope_cpu = previous;
 }
 
 // a path under dir, matched without regard to case (mods come from every kind of system); false if missing
@@ -1929,7 +1987,7 @@ void forge_init(void) {
         if (d) closedir(d);
     }
     str_savedata = gstring("savedata");
-    uint32_t at = PLUGIN_BASE, at2 = PLUGIN2_BASE;
+    uint32_t at = at_plugin, at2 = at_high;
     for (int i = 0; i < nf; i++) {
         size_t len;
         uint8_t *data = read_all(found[i], &len);
@@ -1971,6 +2029,7 @@ void forge_init(void) {
         else at = (at + m->size + 0xFFFF) & ~0xFFFFu;
         if (high) LOG("[forge] %s is in the second plugin region (%08x)\n", name, m->base);
     }
+    at_plugin = at; at_high = at2;
     // Host settings need the overlay even when no Forge mods are installed.
     fnhook_set(text_addr(OFF_UPDATE), hle_register("forge:update", frame_update));
     overlay_start(layers, nl);

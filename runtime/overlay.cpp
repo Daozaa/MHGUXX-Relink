@@ -100,6 +100,8 @@ static std::string utf8_path(const char *path) {
 
 static std::atomic<bool> g_enabled, g_ready, g_open, g_wants_text;
 static std::atomic<bool> g_settings_open, g_forge_open;
+// Never tear down the parent settings transaction just to preview a mod.
+static std::atomic<bool> g_mod_focus, g_mod_front, g_swap_mod;
 static std::atomic<bool> g_forge_over;  // the Forge menu was opened from the settings: they wait under it, not drawn
 static std::mutex g_frame_lock;  // ImGui's frame: the game's thread, or the loading screen's before the game's first
 static float g_font_size;
@@ -231,6 +233,7 @@ void overlay_face_positions(const int positions[4]) {
 }
 int overlay_face_position(int semantic) { return g_face_positions[semantic & 3]; }
 void overlay_request_close(void) {
+    g_mod_front = false;
     settings_panel_request_close();
     g_forge_over = false;  // (the exit question shows, beside the Forge window if it is open)
     g_settings_open = true;
@@ -240,6 +243,7 @@ bool overlay_settings_dirty(void) { return settings_panel_dirty(); }
 void overlay_toggle_settings(void) {
     if (!g_enabled) return;
     if (g_forge_over) { set_open(false); return; }  // (back to the settings under it)
+    if (g_settings_open && g_mod_focus && !g_forge_open) { g_swap_mod = true; return; }
     if (g_settings_open) { settings_panel_request_back(); return; }
     g_settings_open = true;
     set_open(g_forge_open);
@@ -435,8 +439,8 @@ static void apply_input(ImGuiIO &io) {
     // Confirm and Cancel where the host menus have them (menu_confirm.h: the game's MenuConfirm binding, else
     // [Controls] MenuConfirm), in the settings and in Forge's menu alike, so that one button confirms in both (#417).
     // Only Forge's menu: what plugins read (forge_input_*) stays the game's own A and B.
-    bool settings = g_settings_open && !g_forge_over;  // (the settings have the controller)
-    int owner = settings ? 1 : g_forge_open ? 2 : 0;
+    bool settings = g_settings_open && !g_forge_over && !g_mod_front;  // (the settings have the controller)
+    int owner = settings ? 1 : g_forge_open ? 2 : g_mod_front ? 3 : 0;
     int policy = owner ? menu_confirm_policy_now() : MENU_CONFIRM_ORIGINAL;
     if (owner) {
         int a = overlay_face_position(0), b = overlay_face_position(1);
@@ -1665,6 +1669,11 @@ static int rm_ui_checkbox_draw(const char *l, int v) {
 }
 static double rm_ui_slider_draw(const char *l, double v, double mn, double mx, double st) {
     float f = (float)v;
+    if (g_mod_front && l) {
+        const float w = ImGui::GetContentRegionAvail().x;
+        ImGui::SetNextItemWidth(std::max(w * .32f, std::min(w * .58f,
+            w - ImGui::CalcTextSize(l, nullptr, true).x - ImGui::GetStyle().ItemInnerSpacing.x)));
+    }
     ImGui::DragFloat(l ? l : "", &f, (float)(st > 0 ? st : 0.1), (float)mn, (float)mx, "%.2f");
     return (double)f;
 }
@@ -1747,11 +1756,20 @@ void overlay_frame(void *cpu) {
     if (!g_ready) return;
     std::lock_guard<std::mutex> frame(g_frame_lock);
     const int rm_ui_panels = runtime_mods_ui_panel_count();
-#ifdef MHGU_OHOS
-    if (g_open && !g_settings_open && !g_forge_open && rm_ui_panels == 0) set_open(false);
-#endif
+    const bool interactive = rm_ui_panels && runtime_mods_ui_input_any();
+    if (g_open && !g_settings_open && !g_forge_open && !interactive) set_open(false);
+    static uint64_t last_focus;
+    uint64_t focus_seq;
+    const int focused = runtime_mods_ui_panel_focus(&focus_seq);
+    g_mod_focus = focused >= 0;
+    const bool swap_mod = g_swap_mod.exchange(false);
+    if (focus_seq != last_focus) g_mod_front = focused >= 0;
+    else if (swap_mod && g_mod_focus && !settings_panel_confirming()) g_mod_front = !g_mod_front;
+    const bool refocus = focus_seq != last_focus || swap_mod;
+    last_focus = focus_seq;
+    const bool front = g_mod_front && !g_forge_open && !settings_panel_confirming();
     if (!g_settings_open) { bool closed = false; settings_panel(&closed); }
-    if (rm_ui_panels > 0 && runtime_mods_ui_input_any() && !g_open && !g_settings_open) {  // capture input only if a panel wants it
+    if (interactive && !g_open && !g_settings_open) {  // capture input only if a panel wants it
         g_open = true;
         SDL_Window *w = ui_window();
         if (w) SDL_ShowCursor();
@@ -1814,7 +1832,7 @@ void overlay_frame(void *cpu) {
     ImGuiContext &g = *ImGui::GetCurrentContext();
     bool forge_idle = g_forge_open && g.ActiveId == 0 && g.OpenPopupStack.Size == 0 && g.NavWindow &&
                       g.NavWindow == g.NavWindow->RootWindow && !strcmp(g.NavWindow->Name, "forge");
-    bool under = g_forge_over;  // (the settings wait under Forge's menu: neither drawn nor given input)
+    bool under = g_forge_over || front;  // (the settings wait under Forge's menu: neither drawn nor given input)
     const bool editing = touch_edit_active();  // (the layout editor: over the game, instead of the settings panel)
     if (!under && !editing) settings_panel_before_frame(g_settings_open);
     ImGui::NewFrame();
@@ -1822,7 +1840,11 @@ void overlay_frame(void *cpu) {
         bool settings = g_settings_open;
         settings_panel(&settings);
         if (settings_panel_confirming()) settings = true;
-        if (settings != g_settings_open) { g_settings_open = settings; set_open(g_forge_open); }
+        if (settings != g_settings_open) {
+            if (!settings && focused >= 0) runtime_mods_ui_panel_close(focused);
+            g_settings_open = settings;
+            set_open(g_forge_open);
+        }
         if (settings_panel_take_forge() && g_settings_open) {
             g_forge_over = true;
             set_open(true);
@@ -1885,9 +1907,20 @@ void overlay_frame(void *cpu) {
             snprintf(wtitle, sizeof wtitle, "%s##rmui", title);
             const int wants_input = runtime_mods_ui_panel_input(i);
             const int is_page = runtime_mods_ui_panel_page(i);
+            const bool editor = focused == i;
+            if (wants_input && focused >= 0 && (!editor || !front)) continue;
+            if (editor && refocus) ImGui::SetNextWindowFocus();
             float hx = 0, hy = 0, pw = 0, ph = 0;
             int has_pos = runtime_mods_ui_panel_pos(i, &hx, &hy);
             int has_size = runtime_mods_ui_panel_size(i, &pw, &ph);
+            if (editor && has_pos && has_size && !is_page) {
+                // Also keep the title bar and the bottom of a scrolling panel
+                // reachable on small, windowed and unusually narrow displays.
+                hx = std::clamp(hx, 0.f, std::max(0.f, w / scale - 100.f));
+                hy = std::clamp(hy, 0.f, std::max(0.f, h / scale - 80.f));
+                pw = std::min(pw, w / scale - hx - 4);
+                ph = std::min(ph, h / scale - hy - 4);
+            }
             if (is_page) {
                 ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
                 ImGui::SetNextWindowSize(ImVec2((float)w, (float)h), ImGuiCond_Always);
@@ -1900,7 +1933,12 @@ void overlay_frame(void *cpu) {
             ImGuiWindowFlags wf = is_page ? (ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings)
                                 : wants_input ? (ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse)
                                 : (ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings);
+            if (editor && has_size) wf = ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
+                ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoCollapse;
             if (ImGui::Begin(wtitle, &keep, wf)) {
+                if (editor && !g.ActiveId && !g.OpenPopupStack.Size &&
+                    (ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+                     ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))) keep = false;
                 g_rm_origin = ImGui::GetCursorScreenPos();
                 g_rm_content = ImGui::GetContentRegionAvail();
                 runtime_mods_ui_panel_draw(i);

@@ -196,8 +196,9 @@ static const char *symname(const Module *m, const Elf32Sym *s) {
     return memchr(p, 0, m->strsz - s->name) ? p : "";
 }
 
+static int scoped_start = MAX_MODULES;
 uint32_t loader_find_symbol(const char *name) {
-    for (int mi = 0; mi < g_nmodules; mi++) {
+    for (int mi = 0; mi < g_nmodules && mi < scoped_start; mi++) {
         Module *m = &g_modules[mi];
         for (uint32_t i = 1; i < m->nsyms; i++) {
             const Elf32Sym *s = sym(m, i);
@@ -427,7 +428,35 @@ uint32_t loader_module_symbol(const Module *m, const char *name) {
 }
 
 // NRO: a flat image (file offsets are memory offsets) with the segment table at 0x20 and the bss size at 0x38
-Module *loader_load_nro(const char *name, const uint8_t *data, size_t len, uint32_t base) {
+// Scoped modules are never global symbol providers. They can call the
+// subset of Forge for which activation and retirement are well-defined.
+static bool scoped_symbols(const Module *m) {
+    if (m->init || m->init_array_sz || m->tls_size) return false;
+    bool entry = false;
+    for (uint32_t i = 1; i < m->nsyms; i++) {
+        const Elf32Sym *s = sym(m, i);
+        const char *n = symname(m, s);
+        if (!s->shndx) {
+            bool ok = !strcmp(n, "forge_hook_create") || !strncmp(n, "forge_mem_get", 13) ||
+                      !strncmp(n, "forge_input_", 12) || !strncmp(n, "forge_log", 9) ||
+                      !strcmp(n, "forge_fs_openFile") || !strcmp(n, "forge_fs_fileExists") ||
+                      !strcmp(n, "forge_fs_readFile") || !strcmp(n, "forge_fs_closeFile") ||
+                      !strcmp(n, "forge_fs_getFileSize") || !strcmp(n, "forge_fs_getRomFsMountPoint") ||
+                      !strcmp(n, "forge_graphics_isMenuVisible") || !strncmp(n, "ig", 2);
+            if (!ok || !hle_lookup_impl(n) || !strcmp(n, "igImFileWrite")) {
+                LOG("[forge:scope] %s: unsupported import %.100s\n", m->name, n);
+                return false;
+            }
+        } else if (!strncmp(n, "forge_on", 8)) {
+            if (s->value < m->text_off || s->value - m->text_off >= m->text_size ||
+                (s->value & 3) || !strncmp(n, "forge_onNvn", 11)) return false;
+            if (!strcmp(n, "forge_onUpdate") || !strcmp(n, "forge_onInit") ||
+                !strcmp(n, "forge_onImGuiRender") || !strcmp(n, "forge_onImGuiFreeRender")) entry = true;
+        }
+    }
+    return entry;
+}
+static Module *load_nro(const char *name, const uint8_t *data, size_t len, uint32_t base, bool scoped) {
     if (g_nmodules == MAX_MODULES) return NULL;
     if (len < 0x80 || memcmp(data + 0x10, "NRO0", 4)) return NULL;
     uint32_t seg[3][2], bss, mod0;
@@ -461,6 +490,10 @@ Module *loader_load_nro(const char *name, const uint8_t *data, size_t len, uint3
         free((char *)m->name);
         return NULL;
     }
+    if (scoped) {
+        if (!scoped_symbols(m)) { free((char *)m->name); return NULL; }
+        if (scoped_start == MAX_MODULES) scoped_start = g_nmodules;
+    }
     g_nmodules++;
     LOG("loaded %s at %08x size %08x syms %u\n", m->name, base, m->size, m->nsyms);
     uint32_t tls_saved = tls_next;
@@ -471,4 +504,11 @@ Module *loader_load_nro(const char *name, const uint8_t *data, size_t len, uint3
         return NULL;
     }
     return m;
+}
+
+Module *loader_load_nro(const char *name, const uint8_t *data, size_t len, uint32_t base) {
+    return load_nro(name, data, len, base, false);
+}
+Module *loader_load_scoped_nro(const char *name, const uint8_t *data, size_t len, uint32_t base) {
+    return load_nro(name, data, len, base, true);
 }
