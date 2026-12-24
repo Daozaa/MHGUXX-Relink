@@ -41,11 +41,11 @@ int runtime_mods_ui_panel_count(void);
 const char *runtime_mods_ui_panel_title(int index);
 int runtime_mods_ui_panel_draw(int index);
 void runtime_mods_ui_panel_close(int index);
+int runtime_mods_ui_panel_focus(uint64_t *seq);
 int runtime_mods_ui_panel_input(int index);            // 1: panel captures input (default); 0: HUD/click-through
 int runtime_mods_ui_input_any(void);                   // 1 when any active panel wants input capture
 int runtime_mods_ui_panel_pos(int index, float *x, float *y);  // 1 when the panel asked for a fixed position (HUD)
 int runtime_mods_ui_panel_size(int index, float *w, float *h); // 1 when the panel asked for an explicit size
-int runtime_mods_ui_panel_focus(uint64_t *seq);
 int runtime_mods_ui_panel_page(int index);                     // 1 = full-page view (rm.ui_page)
 
 enum {

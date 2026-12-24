@@ -29,13 +29,6 @@ static int set_env(const char *k, const char *v) { return setenv(k, v, 1); }
 #include "runtime_mod.h"
 #include "runtime_mod_internal.h"
 #include "runtime_mod_ui.h"
-#include "mod_native_resources.h"
-#include "mod_native_scoped.h"
-extern int rm_native_panel_focus_v1(const struct RmHostApi *, int, int);
-
-extern int rm_native_guest_arena_stats(RmGuestArenaStats *out);
-extern int rm_native_guest_call_ex(RmGuestCallEx *call);
-extern const RmInterfaceHeader *rm_native_query_interface(const RmInterfaceQuery *q);
 
 static int checks, fails;
 #define CHECK(c) do { checks++; if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
@@ -110,7 +103,6 @@ static uint32_t g_fake_hle_next;
 uint32_t hle_try_alloc(uint32_t size) {
     uint32_t a = g_fake_hle_next ? g_fake_hle_next : 0x240000u;
     g_fake_hle_next = a + ((size + 63u) & ~63u);
-    memset(G2H(a), 0, g_fake_hle_next - a);
     return a;
 }
 static int g_interp_exec_runs;
@@ -124,7 +116,6 @@ void interp_run(Cpu *c) {
 
 static void dummy_fn(Cpu *c) { (void)c; }
 GuestFn dispatch_lookup(uint32_t addr) {
-    if (addr == 0x220110u) return dummy_fn;
     if (addr == 0x5DA8FCu || addr == 0x370968u || addr == 0x297DDCu || addr == 0x29DD40u ||
         addr == 0x267254u || addr == 0x3FF308u || addr == 0x33C208u || addr == 0x220000u ||
         addr == 0x220100u || addr == 0x220104u || addr == 0x220108u || addr == 0x29D6F8u ||
@@ -156,18 +147,6 @@ void fnhook_call_original(Cpu *c, uint32_t addr) {
     else c->r[0] = 0xABCDu;
 }
 void rt_dispatch(Cpu *c) {
-    if (c->pc == 0x220110u) {
-        uint32_t n = c->r[0], sum = 0;
-        for (uint32_t i = 1; i < n; i++)
-            sum += i * (i < 4 ? c->r[i] : LD32(c->r[13] + (i-4)*4));
-        c->r[0] = sum;
-        c->r[1] = c->r[13];
-        c->r[2] = c->r[4];
-        c->r[3] = c->r[14];
-        c->v.f[0] += 1.5f;
-        c->v.df[7] *= 2.0;
-        return;
-    }
     if (c->pc == 0x3FF308u) c->r[0] += 100u;
     else if (c->pc == 0x370968u) c->r[0] = 3u * c->r[0] + 2u * c->r[1] + c->r[2];
     else if (c->pc == 0x5DA8FCu) c->r[0] += 100u;
@@ -1662,93 +1641,6 @@ static void test_ui_panel(void) {
     CHECK(runtime_mods_ui_panel_count() == 0);
 }
 
-static void test_guest_call_ex(void) {
-    printf("\n== extended guest call: AAPCS words, VFP banks and stack isolation ==\n");
-    Cpu c = {0};
-    c.r[4] = 1234;
-    c.r[13] = 0x12018008u;
-    c.r[14] = 5678;
-    c.v.f[0] = 42.0f;
-    Cpu before = c;
-    ST32(c.r[13], 0x12345678);
-    RmGuestCallEx q = { .size = sizeof q, .version = 1, .addr = 0x220110u, .vfp_count = 16 };
-    g_cur_cpu = NULL;
-    CHECK(rm_native_guest_call_ex(&q) < 0);
-    g_cur_cpu = &c;
-    float f = 0.5f;
-    double d = 2.25;
-    memcpy(q.vfp, &f, sizeof f);
-    memcpy(q.vfp + 14, &d, sizeof d);
-    for (unsigned n = 1; n <= 32; n++) {
-        q.words[0] = q.word_count = n;
-        for (unsigned i = 1; i < n; i++) q.words[i] = i;
-        CHECK(!rm_native_guest_call_ex(&q) && q.out_r[0] == n*(n-1)*(2*n-1)/6);
-        CHECK(!(q.out_r[1] & 15) && q.out_r[1] + 112 <= c.r[13] && q.out_r[2] == 1234 && !q.out_r[3]);
-    }
-    memcpy(&f, q.out_vfp, sizeof f);
-    memcpy(&d, q.out_vfp + 14, sizeof d);
-    CHECK(f == 2.0f && d == 4.5 && !q.out_vfp[3]);
-    CHECK(!memcmp(&before, &c, sizeof c) && LD32(c.r[13]) == 0x12345678);
-    q.word_count = 33;
-    CHECK(rm_native_guest_call_ex(&q) < 0);
-    q.word_count = 10; q.vfp_count = 17;
-    CHECK(rm_native_guest_call_ex(&q) < 0);
-    q.vfp_count = 0; q.version++;
-    CHECK(rm_native_guest_call_ex(&q) < 0);
-    q.version = 1; q.size--;
-    CHECK(rm_native_guest_call_ex(&q) < 0);
-    q.size++; q.addr++;
-    CHECK(rm_native_guest_call_ex(&q) < 0);
-    q.addr--; c.r[13] = 0x12000000;
-    CHECK(rm_native_guest_call_ex(&q) < 0);
-    g_cur_cpu = NULL;
-}
-
-static void test_guest_arena(void) {
-    printf("\n== guest arena: reuse, split at capacity, gaps and coalescing ==\n");
-    start(NULL, 0);
-    uint32_t saved = g_fake_hle_next;
-    g_fake_hle_next = 0x14000000u;
-    RmGuestArenaStats stats = { .size = sizeof stats, .version = 2 };
-    CHECK(rm_native_guest_arena_stats(&stats) < 0 && stats.version == 2);
-    stats.version = 1;
-    stats.size--;
-    CHECK(rm_native_guest_arena_stats(&stats) < 0);
-    stats.size++;
-    CHECK(!rm_host_guest_alloc(NULL, 0));
-    CHECK(!rm_host_guest_alloc(NULL, (16u << 20) + 1));
-    uint32_t a[64];
-    for (int i = 0; i < 64; i++)
-        a[i] = rm_host_guest_alloc(NULL, i == 0 ? 1024 : i == 2 ? 256 : 1);
-    CHECK(a[0] == 0x14000000u && a[63] == a[0] + 1024 + 256 + 61 * 64);
-    ST32(a[2], 0x12345678);
-    CHECK(rm_host_guest_free(NULL, a[0] + 64) < 0);
-    CHECK(!rm_host_guest_free(NULL, a[0]) && !rm_host_guest_free(NULL, a[2]));
-    CHECK(rm_host_guest_free(NULL, a[2]) < 0);
-    CHECK(rm_host_guest_alloc(NULL, 129) == a[2] && !LD32(a[2]));
-    CHECK(!rm_native_guest_arena_stats(&stats) && stats.live_blocks == 63 && stats.free_blocks == 2);
-    CHECK(stats.reusable_bytes == 1088 && stats.largest_free == 1024);
-    for (int i = 0; i < 64; i += 2) if (i) CHECK(!rm_host_guest_free(NULL, a[i]));
-    for (int i = 1; i < 64; i += 2) CHECK(!rm_host_guest_free(NULL, a[i]));
-    uint32_t end = g_fake_hle_next;
-    int ok = 1;
-    for (int i = 1; i <= 4096; i++) {
-        uint32_t b = rm_host_guest_alloc(NULL, (unsigned)i);
-        if (b != a[0] || rm_host_guest_free(NULL, b)) { ok = 0; break; }
-    }
-    CHECK(ok && g_fake_hle_next == end);
-    CHECK(!rm_native_guest_arena_stats(&stats) && !stats.live_bytes && stats.free_blocks == 1);
-    CHECK(stats.largest_free == end - a[0]);
-    uint32_t gap = hle_try_alloc(64);
-    ST32(gap, 123);
-    uint32_t big = rm_host_guest_alloc(NULL, 16u << 20);
-    CHECK(big == gap + 64 && !rm_host_guest_free(NULL, big));
-    CHECK(!rm_native_guest_arena_stats(&stats) && stats.free_blocks == 2 && stats.largest_free == (16u << 20));
-    CHECK(LD32(gap) == 123);
-    stop();
-    g_fake_hle_next = saved;
-}
-
 static void test_guest_call(void) {
     printf("\n== guest_call from a hook (host -> recompiled function) ==\n");
     const char *ids[] = {"guest-call"};
@@ -2734,34 +2626,11 @@ static void test_native_p4(void) {
     g_notice_text[0] = 0;
     start(ids, 1);
     printf("native-p4: loaded=%d failed=%d err=%s\n", runtime_mods_loaded_count(), runtime_mods_failed_count(), runtime_mods_last_init_error());
-    RmInterfaceQuery q = { sizeof q, 1, "native-p4", "probe", 1, sizeof(RmInterfaceHeader) };
-    CHECK(rm_native_query_interface(&q) != NULL);
-    q.min_size++;
-    CHECK(!rm_native_query_interface(&q));
-    q.min_size--; q.abi++;
-    CHECK(!rm_native_query_interface(&q));
-    q.abi--; q.name = "absent";
-    CHECK(!rm_native_query_interface(&q));
-    q.name = "probe"; q.mod_id = "absent";
-    CHECK(!rm_native_query_interface(&q));
-    q.mod_id = "native-p4"; q.size--;
-    CHECK(!rm_native_query_interface(&q));
-    q.size++;
     CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
     CHECK(runtime_mods_ui_panel_count() == 2 && runtime_mods_ui_panel_input(0) == 0 && runtime_mods_ui_panel_page(0) == 0);
     CHECK(runtime_mods_ui_panel_input(1) == 1 && runtime_mods_ui_panel_page(1) == 1);
-    typedef struct {
-        RmInterfaceHeader header;
-        const struct RmHostApi *api;
-        int hud, page;
-    } PanelProbe;
-    RmInterfaceQuery probe = {sizeof probe, 1, "native-p4", "panels", 1, sizeof(PanelProbe)};
-    const PanelProbe *panels = (const PanelProbe *)rm_native_query_interface(&probe);
     uint64_t focus_seq = 0;
-    CHECK(panels && !rm_native_panel_focus_v1(panels->api, panels->hud, 1));
-    CHECK(runtime_mods_ui_panel_focus(&focus_seq) == -1 && !focus_seq);
-    CHECK(panels && rm_native_panel_focus_v1(panels->api, panels->page, 1));
-    CHECK(runtime_mods_ui_panel_focus(&focus_seq) == 1 && focus_seq != 0);
+    CHECK(runtime_mods_ui_panel_focus(&focus_seq) == -1 && focus_seq == 0);
     float px = 0, py = 0, pw = 0, ph = 0;
     CHECK(runtime_mods_ui_panel_pos(0, &px, &py) == 1 && px == 120.0f && py == 40.0f);
     CHECK(runtime_mods_ui_panel_size(0, &pw, &ph) == 1 && pw == 160.0f && ph == 48.0f);
@@ -2778,6 +2647,7 @@ static void test_native_p4(void) {
     CHECK(runtime_mods_ui_panel_draw(1) == 0);
     rm_ui_draw_bind(NULL);
     CHECK(!strcmp(g_ui_text_seen, "native page"));
+    CHECK(runtime_mods_ui_panel_focus(&focus_seq) == 1 && focus_seq != 0);
     g_in_n = 2; g_in_codes[0] = 44; g_in_codes[1] = 0x2000; g_in_key = 44;
     memset(&g_in_mouse, 0, sizeof g_in_mouse);
     g_in_mouse.x = 100.5f; g_in_mouse.y = 20.0f; g_in_mouse.inside = true; g_in_mouse.buttons = 1;
@@ -2801,10 +2671,8 @@ static void test_native_p4(void) {
     CHECK(!runtime_mods_ui_panel_page(1) && !runtime_mods_ui_panel_size(1, NULL, NULL));
     runtime_mods_ui_panel_close(0);
     CHECK(!runtime_mods_ui_panel_count() && !runtime_mods_ui_input_any());
-    CHECK(panels && !rm_native_panel_focus_v1(panels->api, panels->page, 0));
     CHECK(runtime_mods_ui_panel_focus(&focus_seq) == -1 && !focus_seq);
     stop();
-    CHECK(!rm_native_query_interface(&q));
 }
 
 static void test_save_api(void) {
@@ -3036,9 +2904,6 @@ int main(int argc, char **argv) {
     void *fake_got = guest_map((uintptr_t)(GUEST_BASE + 0x460000ull), 0x10000);
     if (!fake_got) { perror("map fake GOT region"); return 2; }
     memset(fake_got, 0, 0x10000);
-    if (!guest_map((uintptr_t)(GUEST_BASE + 0x14000000ull), 0x1010000)) {
-        perror("map guest arena"); return 2;
-    }
 #endif
     remove("obj/runtime-mod-test/trust-io.txt");
     mkdir("obj/runtime-mod-test/save", 0755);
@@ -3146,8 +3011,6 @@ int main(int argc, char **argv) {
     test_setting_types();
     test_addr_hooks();
     test_guest_call();
-    test_guest_arena();
-    test_guest_call_ex();
     test_fp_call();
     test_empty_rm_originals();
     test_hit_settle();

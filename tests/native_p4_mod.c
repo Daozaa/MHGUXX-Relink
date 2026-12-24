@@ -1,22 +1,16 @@
 // P4.3 native ABI v9 probe mod: keybind rows, RomFS read, TCP/UDP loopback, HUD panel, input snapshot.
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+
 #include "mod_native.h"
-#include "mod_native_resources.h"
+#include "mod_native_scoped.h"
 #include <stdio.h>
 #include <string.h>
 
 static int g_frame_done;
-static struct {
-    RmInterfaceHeader header;
-    const RmHostApi *api;
-    int hud, page;
-} panel_probe;
-
-RM_NATIVE_EXPORT const RmInterfaceHeader *rmod_query_interface(const char *name, uint32_t abi) {
-    static const RmInterfaceHeader table = { sizeof table, 1 };
-    (void)abi;  // Return a fixed version to exercise host-side validation.
-    if (!strcmp(name, "panels")) return &panel_probe.header;
-    return !strcmp(name, "probe") ? &table : NULL;
-}
 
 static void on_panel(const RmHostApi *api, void *user) {
     (void)user;
@@ -24,9 +18,17 @@ static void on_panel(const RmHostApi *api, void *user) {
     api->ui_progress(0, 0, 100, 8, 0.5f, 0x50D070FFu, 0x223344FFu);
 }
 
+static int panel_test_hud, panel_test_page;
 static void on_page(const RmHostApi *api, void *user) {
     (void)user;
-    api->ui_text(api, "native page");
+#ifdef _WIN32
+    RmNativePanelFocusV1 focus = (RmNativePanelFocusV1)GetProcAddress(GetModuleHandleW(NULL), "rm_native_panel_focus_v1");
+#else
+    RmNativePanelFocusV1 focus = (RmNativePanelFocusV1)dlsym(RTLD_DEFAULT, "rm_native_panel_focus_v1");
+#endif
+    int ok = focus && focus(api, panel_test_page, 0) &&
+             !focus(api, panel_test_hud, 1) && focus(api, panel_test_page, 1);
+    api->ui_text(api, ok ? "native page" : "panel focus failed");
 }
 
 static void on_frame(const RmHostApi *api, void *user, const char *name, double dt) {
@@ -122,11 +124,6 @@ RM_NATIVE_EXPORT int rmod_init(const RmHostApi *api) {
     // v13: full-page view + save transaction
     int pg = 0;
     if (api->ui_page_add(api, "P4 Page", on_page, NULL, &pg) != 0) return 20;
-    panel_probe.header.size = sizeof panel_probe;
-    panel_probe.header.abi = 1;
-    panel_probe.api = api;
-    panel_probe.hud = hp;
-    panel_probe.page = pg;
     if (api->save_tx_begin(api) != 0 || api->save_tx_status(api) != 0) return 31;
     if (api->save_tx_write(api, "save_0/native-tx.txt", "ntx", 3) != 0) return 32;
     if (api->save_tx_status(api) != 1) return 33;
@@ -143,6 +140,8 @@ RM_NATIVE_EXPORT int rmod_init(const RmHostApi *api) {
     if (api->shared_delete(api, "native-p4.kv") != 0 || api->shared_exists(api, "native-p4.kv")) return 42;
     int h = 0;
     if (api->event_add(api, "host.frame", 0, on_frame, NULL, &h) != 0) return 20;
+    panel_test_hud = hp;
+    panel_test_page = pg;
     api->log(api, 0, "native-p4 init ok");
     return 0;
 }
