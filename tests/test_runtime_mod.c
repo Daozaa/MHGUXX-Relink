@@ -32,6 +32,7 @@ static int set_env(const char *k, const char *v) { return setenv(k, v, 1); }
 #include "mod_native_resources.h"
 
 extern int rm_native_guest_arena_stats(RmGuestArenaStats *out);
+extern int rm_native_guest_call_ex(RmGuestCallEx *call);
 
 static int checks, fails;
 #define CHECK(c) do { checks++; if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
@@ -120,6 +121,7 @@ void interp_run(Cpu *c) {
 
 static void dummy_fn(Cpu *c) { (void)c; }
 GuestFn dispatch_lookup(uint32_t addr) {
+    if (addr == 0x220110u) return dummy_fn;
     if (addr == 0x5DA8FCu || addr == 0x370968u || addr == 0x297DDCu || addr == 0x29DD40u ||
         addr == 0x267254u || addr == 0x3FF308u || addr == 0x33C208u || addr == 0x220000u ||
         addr == 0x220100u || addr == 0x220104u || addr == 0x220108u || addr == 0x29D6F8u ||
@@ -151,6 +153,18 @@ void fnhook_call_original(Cpu *c, uint32_t addr) {
     else c->r[0] = 0xABCDu;
 }
 void rt_dispatch(Cpu *c) {
+    if (c->pc == 0x220110u) {
+        uint32_t n = c->r[0], sum = 0;
+        for (uint32_t i = 1; i < n; i++)
+            sum += i * (i < 4 ? c->r[i] : LD32(c->r[13] + (i-4)*4));
+        c->r[0] = sum;
+        c->r[1] = c->r[13];
+        c->r[2] = c->r[4];
+        c->r[3] = c->r[14];
+        c->v.f[0] += 1.5f;
+        c->v.df[7] *= 2.0;
+        return;
+    }
     if (c->pc == 0x3FF308u) c->r[0] += 100u;
     else if (c->pc == 0x370968u) c->r[0] = 3u * c->r[0] + 2u * c->r[1] + c->r[2];
     else if (c->pc == 0x5DA8FCu) c->r[0] += 100u;
@@ -1645,6 +1659,48 @@ static void test_ui_panel(void) {
     CHECK(runtime_mods_ui_panel_count() == 0);
 }
 
+static void test_guest_call_ex(void) {
+    printf("\n== extended guest call: AAPCS words, VFP banks and stack isolation ==\n");
+    Cpu c = {0};
+    c.r[4] = 1234;
+    c.r[13] = 0x12018008u;
+    c.r[14] = 5678;
+    c.v.f[0] = 42.0f;
+    Cpu before = c;
+    ST32(c.r[13], 0x12345678);
+    RmGuestCallEx q = { .size = sizeof q, .version = 1, .addr = 0x220110u, .vfp_count = 16 };
+    g_cur_cpu = NULL;
+    CHECK(rm_native_guest_call_ex(&q) < 0);
+    g_cur_cpu = &c;
+    float f = 0.5f;
+    double d = 2.25;
+    memcpy(q.vfp, &f, sizeof f);
+    memcpy(q.vfp + 14, &d, sizeof d);
+    for (unsigned n = 1; n <= 32; n++) {
+        q.words[0] = q.word_count = n;
+        for (unsigned i = 1; i < n; i++) q.words[i] = i;
+        CHECK(!rm_native_guest_call_ex(&q) && q.out_r[0] == n*(n-1)*(2*n-1)/6);
+        CHECK(!(q.out_r[1] & 15) && q.out_r[1] + 112 <= c.r[13] && q.out_r[2] == 1234 && !q.out_r[3]);
+    }
+    memcpy(&f, q.out_vfp, sizeof f);
+    memcpy(&d, q.out_vfp + 14, sizeof d);
+    CHECK(f == 2.0f && d == 4.5 && !q.out_vfp[3]);
+    CHECK(!memcmp(&before, &c, sizeof c) && LD32(c.r[13]) == 0x12345678);
+    q.word_count = 33;
+    CHECK(rm_native_guest_call_ex(&q) < 0);
+    q.word_count = 10; q.vfp_count = 17;
+    CHECK(rm_native_guest_call_ex(&q) < 0);
+    q.vfp_count = 0; q.version++;
+    CHECK(rm_native_guest_call_ex(&q) < 0);
+    q.version = 1; q.size--;
+    CHECK(rm_native_guest_call_ex(&q) < 0);
+    q.size++; q.addr++;
+    CHECK(rm_native_guest_call_ex(&q) < 0);
+    q.addr--; c.r[13] = 0x12000000;
+    CHECK(rm_native_guest_call_ex(&q) < 0);
+    g_cur_cpu = NULL;
+}
+
 static void test_guest_arena(void) {
     printf("\n== guest arena: reuse, split at capacity, gaps and coalescing ==\n");
     start(NULL, 0);
@@ -3050,6 +3106,7 @@ int main(int argc, char **argv) {
     test_addr_hooks();
     test_guest_call();
     test_guest_arena();
+    test_guest_call_ex();
     test_fp_call();
     test_empty_rm_originals();
     test_hit_settle();

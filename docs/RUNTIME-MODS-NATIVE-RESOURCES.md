@@ -18,3 +18,20 @@ A new allocation may also use fresh HLE space. These numbers do not measure VRAM
 The allocator uses the smallest suitable free block and merges adjacent
 free spans without crossing other HLE allocations. The 64 MiB shared heap,
 16 MiB request cap, zero fill and address stability of live blocks are unchanged.
+
+## rm_native_guest_call_ex
+
+Pass a zero-initialized `RmGuestCallEx` with size, version 1 and an aligned
+recompiled ARM function address. Set word_count to the number of core and
+stack words, including ABI padding. A ten-word terrain query uses four
+core registers and six stack words. For hard-float signatures set vfp_count
+to the number of 32-bit lanes in use and copy float or double bits with
+memcpy. The mod must know the guest signature, supply guest addresses and
+handle any hidden result pointer. This entry point does no signature inference.
+
+On success (0), read out_r and out_vfp as raw register words. A negative
+return leaves outputs unchanged. Only invoke from a game-thread callback
+with a valid CPU and enough guest stack for the callee. The host checks
+4 KiB below the argument area. Guest writes and other game side effects
+persist. Recursive use is rejected. The v17 guest_call, guest_call_fp,
+guest_exec and script bindings retain their original limits.

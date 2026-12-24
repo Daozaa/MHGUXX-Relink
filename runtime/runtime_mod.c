@@ -2962,6 +2962,47 @@ int rm_host_guest_call_fp(RmMod *mod, uint32_t addr, const uint32_t *ints, int n
     return 0;
 }
 
+// Optional native export. Keep the v17 calls and Lua/WASM limits unchanged.
+// A nested host dispatch can see the outer CPU via kernel_current_cpu, so
+// reject re-entry rather than reusing the in-flight argument area.
+RM_NATIVE_EXPORT int rm_native_guest_call_ex(RmGuestCallEx *call) {
+    static _Thread_local int in_call;
+    if (!call || call->version != 1 || call->size < sizeof *call ||
+        call->word_count > 32 || call->vfp_count > 16) {
+        set_error("guest_call_ex: expected v1, up to 32 words and 16 VFP lanes");
+        return -1;
+    }
+    Cpu *cur = kernel_current_cpu();
+    if (!cur || in_call) {
+        set_error("guest_call_ex: requires a non-recursive game thread call");
+        return -1;
+    }
+    if (!call->addr || (call->addr & 3u) || call->addr >= HLE_BASE || !dispatch_lookup(call->addr)) {
+        set_error("guest_call_ex: %08x is not a recompiled ARM function entry", call->addr);
+        return -1;
+    }
+    // Reserve 128 bytes below the current SP for 28 stack words plus
+    // alignment, with mapped space below them for the callee's own frame.
+    uint32_t top = cur->r[13] & ~15u;
+    if (top < 0x1080u || !kernel_mapped(top - 0x1080u, 0x1080u)) {
+        set_error("guest_call_ex: guest stack is not mapped below sp");
+        return -1;
+    }
+    Cpu tmp = *cur;
+    tmp.pc = call->addr;
+    tmp.r[13] = top - 128u;
+    tmp.r[14] = 0;
+    for (unsigned i = 0; i < 4; i++) tmp.r[i] = i < call->word_count ? call->words[i] : 0;
+    for (unsigned i = 0; i < 16; i++) tmp.v.s[i] = i < call->vfp_count ? call->vfp[i] : 0;
+    for (unsigned i = 4; i < call->word_count; i++) ST32(tmp.r[13] + 4u * (i - 4), call->words[i]);
+    in_call = 1;
+    rt_dispatch(&tmp);
+    in_call = 0;
+    memcpy(call->out_r, tmp.r, sizeof call->out_r);
+    memcpy(call->out_vfp, tmp.v.s, sizeof call->out_vfp);
+    return 0;
+}
+
 // ---- P4 guest arena: guest_alloc/free (reuse inside the 64MiB HLE heap; freed blocks are reused, never returned to the bump allocator) ----
 static pthread_mutex_t g_guest_arena_lock = PTHREAD_MUTEX_INITIALIZER;
 static RmGuestBlock *guest_block_at(uint32_t addr) {
